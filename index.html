@@ -219,6 +219,7 @@ tbody td.wrap{white-space:normal;max-width:160px}
       <div class="division-cards">
         <button class="division-card" id="div-office" onclick="selectDivision('office')">🏢 사무실 · 직영쇼룸</button>
         <button class="division-card" id="div-dept" onclick="selectDivision('dept')">🏬 백화점</button>
+        <button class="division-card" id="div-logi" onclick="selectDivision('logi')">🚚 물류센터</button>
       </div>
 
       <div id="store-select" style="display:none">
@@ -317,6 +318,9 @@ tbody td.wrap{white-space:normal;max-width:160px}
             <option value="">전체 상태</option>
             <option value="pending">대기</option><option value="paid">지급완료</option><option value="rejected">반려</option>
           </select>
+          <label style="font-size:13px;color:var(--gray-700);display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input type="checkbox" id="f-dup" onchange="renderReceipts()"> ⚠️ 중복 의심만 (<span id="f-dup-count">0</span>건)
+          </label>
           <div class="spacer"></div>
           <button class="btn-excel" onclick="exportReceipts()">📥 엑셀</button>
         </div>
@@ -459,9 +463,23 @@ tbody td.wrap{white-space:normal;max-width:160px}
 <div class="toast" id="toast"></div>
 
 <script>
-const API_URL = 'https://script.google.com/macros/s/AKfycbyszZdZzNexza30CagR-EI_L3y-YPESeww7pKhoQvc8-Qxm2DXXjdcqgRvp_FekcUjp4Q/exec';
 let adminToken = '';   // 로그인 후 서버가 발급 (비밀번호는 화면 코드에 없음)
-const STORES = ['롯데일산','롯데광주','롯데수원','롯데동탄','롯데대전','롯데대구','롯데김포','롯데광복','롯데몰 메종동부산','물류센터'];
+const STORES = ['롯데일산','롯데광주','롯데수원','롯데동탄','롯데대전','롯데대구','롯데김포','롯데광복','롯데몰 메종동부산'];
+// 화면에 넣는 글자를 안전하게 (직원이 입력한 값이 관리자 화면에서 코드로 실행되지 않도록)
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+// 소속 → 저장값 / 표시값
+function divisionValue() {
+  if (wDivision === '백화점') return '백화점 · ' + wStore;
+  if (wDivision === '물류센터') return '물류센터';
+  return '사무실+직영쇼룸';
+}
+function divisionText() {
+  if (wDivision === '백화점') return '백화점 · ' + wStore;
+  if (wDivision === '물류센터') return '물류센터';
+  return '사무실 · 직영쇼룸';
+}
 const BOOK_RATIO = 50; // 도서 지원 비율 (%)
 
 let submissions = [];
@@ -476,15 +494,19 @@ function dateOnly(v) {
   return m ? m[1] : String(v);
 }
 const PUBLIC_ACTIONS = { addReceipt: 1, addBook: 1 };   // 직원 접수만 로그인 없이 가능
+// 서버(Apps Script)의 api() 를 호출 — 서버 주소가 화면 코드에 필요 없음
+function callServer(body) {
+  return new Promise((resolve, reject) => {
+    if (typeof google === 'undefined' || !google.script || !google.script.run) {
+      reject(new Error('Apps Script 안에서만 동작합니다')); return;
+    }
+    google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).api(body);
+  });
+}
 async function apiPost(payload) {
   const body = Object.assign({}, payload);
   if (!PUBLIC_ACTIONS[body.action] && body.action !== 'login') body.token = adminToken;
-  const res = await fetch(API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(body)
-  });
-  const json = await res.json();
+  const json = await callServer(body);
   if (json && json.error === 'unauthorized' && body.action !== 'login') {
     adminLogout();
     showToast('로그인이 만료되었습니다. 다시 로그인해주세요');
@@ -512,6 +534,7 @@ let wDivision = ''; // '사무실+직영쇼룸' | '백화점'
 let wStore = '';
 let cardId = 0;
 const cardPhotos = {};
+const cardHashes = {};   // { sha: 원본 파일 지문, dhash: 비슷한 사진 판별값 }
 
 // 지점 그리드 생성
 const storeGrid = document.getElementById('store-grid');
@@ -530,9 +553,10 @@ STORES.forEach(s => {
 function selectDivision(type) {
   document.getElementById('div-office').classList.toggle('selected', type === 'office');
   document.getElementById('div-dept').classList.toggle('selected', type === 'dept');
-  wDivision = type === 'office' ? '사무실+직영쇼룸' : '백화점';
+  document.getElementById('div-logi').classList.toggle('selected', type === 'logi');
+  wDivision = type === 'office' ? '사무실+직영쇼룸' : type === 'logi' ? '물류센터' : '백화점';
   document.getElementById('store-select').style.display = type === 'dept' ? 'block' : 'none';
-  if (type === 'office') { wStore = ''; document.querySelectorAll('.store-btn').forEach(x => x.classList.remove('selected')); }
+  if (type !== 'dept') { wStore = ''; document.querySelectorAll('.store-btn').forEach(x => x.classList.remove('selected')); }
 }
 
 function goStep(n) {
@@ -594,6 +618,7 @@ function addCard() {
 
 function delCard(id) {
   delete cardPhotos[id];
+  delete cardHashes[id];
   const el = document.getElementById('card-' + id);
   if (el) el.remove();
   renumber(); calcTotal();
@@ -626,8 +651,19 @@ async function attachPhoto(id, input) {
   const btn = document.getElementById('ph-btn-' + id);
   btn.textContent = '사진 처리 중...';
   try {
-    const base64 = await compressImage(file, 1200, 0.7);
-    cardPhotos[id] = base64;
+    const [img, sha] = await Promise.all([compressImage(file, 1200, 0.7), fileSha256(file)]);
+    // 같은 접수 안에서 이미 붙인 사진인지 확인
+    const sameCard = Object.keys(cardHashes).find(k => Number(k) !== id && sha && cardHashes[k].sha === sha);
+    if (sameCard !== undefined) {
+      input.value = '';
+      btn.textContent = '📷 영수증 사진 찍기';
+      btn.classList.remove('attached');
+      delete cardPhotos[id]; delete cardHashes[id];
+      showToast('⚠️ 이미 다른 영수증에 붙인 사진이에요');
+      return;
+    }
+    cardPhotos[id] = img.dataUrl;
+    cardHashes[id] = { sha, dhash: img.dhash };
     btn.classList.add('attached');
     btn.textContent = '✅ 사진 첨부 완료 (다시 누르면 변경)';
     showToast('사진이 첨부되었어요!');
@@ -648,7 +684,9 @@ function compressImage(file, maxWidth, quality) {
         const canvas = document.createElement('canvas');
         canvas.width = w; canvas.height = h;
         canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        let dhash = '';
+        try { dhash = imageDhash(img); } catch (x) {}
+        resolve({ dataUrl: canvas.toDataURL('image/jpeg', quality), dhash });
       };
       img.onerror = reject;
       img.src = e.target.result;
@@ -657,6 +695,40 @@ function compressImage(file, maxWidth, quality) {
     reader.readAsDataURL(file);
   });
 }
+
+// 원본 파일의 지문(SHA-256). 같은 파일을 다시 고르면 같은 값이 나옴
+async function fileSha256(file) {
+  try {
+    if (!window.crypto || !crypto.subtle) return '';
+    const buf = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+    return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+  } catch (e) { return ''; }
+}
+// 비슷한 사진 판별값(dHash 256비트): 사진을 17x16 흑백으로 줄여 밝기 변화 방향만 기록
+// → 크기를 줄이거나 다시 저장·캡처한 같은 사진은 거의 같은 값이 나옴
+function imageDhash(img) {
+  const W = 17, H = 16;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const g = [];
+  for (let i = 0; i < W * H; i++) g.push(d[i*4] * 0.299 + d[i*4+1] * 0.587 + d[i*4+2] * 0.114);
+  let hex = '', nib = 0, n = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W - 1; x++) {
+    nib = (nib << 1) | (g[y*W + x] > g[y*W + x + 1] ? 1 : 0);
+    if (++n % 4 === 0) { hex += nib.toString(16); nib = 0; }
+  }
+  return hex;   // 64자리
+}
+function dhashWords(h) {
+  const w = new Uint32Array(8);
+  for (let k = 0; k < 8; k++) w[k] = parseInt(h.substr(k * 8, 8), 16) >>> 0;
+  return w;
+}
+function popcount(x) { x = x >>> 0; x = x - ((x >>> 1) & 0x55555555); x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return Math.imul((x + (x >>> 4)) & 0x0F0F0F0F, 0x01010101) >>> 24; }
+function dhashDistance(a, b) { let s = 0; for (let k = 0; k < 8; k++) s += popcount(a[k] ^ b[k]); return s; }
+const SIMILAR_MAX = 12;   // 256비트 중 이만큼 이하로 다르면 '유사 사진'
 
 function calcTotal() {
   let sum = 0;
@@ -705,8 +777,13 @@ function collectCards() {
     if (!date || !content || !place || !amount) error = error || `영수증 ${i+1}의 빈칸을 채워주세요`;
     if (isBook && !bookTitle) error = error || `영수증 ${i+1}의 책 제목을 입력해주세요`;
     if (!cardPhotos[id]) error = error || `영수증 ${i+1}의 사진을 첨부해주세요 📷`;
-    items.push({ isBook, date, content, place, amount, bookTitle, photo: cardPhotos[id] || '' });
+    const hs = cardHashes[id] || {};
+    items.push({ isBook, date, content, place, amount, bookTitle, photo: cardPhotos[id] || '', sha: hs.sha || '', dhash: hs.dhash || '' });
   });
+  // 같은 접수 안 동일 파일
+  for (let a = 0; a < items.length && !error; a++) for (let b = a + 1; b < items.length; b++) {
+    if (items[a].sha && items[a].sha === items[b].sha) { error = `영수증 ${a+1}과 ${b+1}의 사진이 같아요`; break; }
+  }
   return { items, error };
 }
 
@@ -721,7 +798,7 @@ function goStep3() {
 function buildConfirm(items) {
   const author = document.getElementById('w-author').value.trim();
   const month = document.getElementById('w-month').value;
-  const divText = wDivision === '백화점' ? '백화점 · ' + wStore : '사무실 · 직영쇼룸';
+  const divText = divisionText();
   const effAmt = x => x.isBook ? Math.floor(x.amount * BOOK_RATIO / 100) : x.amount;
   const total = items.reduce((s, x) => s + effAmt(x), 0);
   const bookItems = items.filter(x => x.isBook);
@@ -729,7 +806,7 @@ function buildConfirm(items) {
   let html = `
     <div class="confirm-box">
       <h4>기본 정보</h4>
-      <div class="crow"><span>이름</span><b>${author}</b></div>
+      <div class="crow"><span>이름</span><b>${esc(author)}</b></div>
       <div class="crow"><span>지출월</span><b>${month}</b></div>
       <div class="crow"><span>소속</span><b>${divText}</b></div>
     </div>
@@ -738,12 +815,19 @@ function buildConfirm(items) {
   items.forEach(x => {
     if (x.isBook) {
       const support = effAmt(x);
-      html += `<div class="crow"><span>${x.bookTitle} <span class="book-tag">📚 구매 ₩${x.amount.toLocaleString('ko-KR')}의 50%</span></span><b>₩${support.toLocaleString('ko-KR')}</b></div>`;
+      html += `<div class="crow"><span>${esc(x.bookTitle)} <span class="book-tag">📚 구매 ₩${x.amount.toLocaleString('ko-KR')}의 50%</span></span><b>₩${support.toLocaleString('ko-KR')}</b></div>`;
     } else {
-      html += `<div class="crow"><span>${x.content} (${x.place})</span><b>₩${x.amount.toLocaleString('ko-KR')}</b></div>`;
+      html += `<div class="crow"><span>${esc(x.content)} (${esc(x.place)})</span><b>₩${x.amount.toLocaleString('ko-KR')}</b></div>`;
     }
   });
   html += `<div class="crow"><span>요청 합계</span><b style="color:var(--red)">₩${total.toLocaleString('ko-KR')}</b></div></div>`;
+  // 같은 접수 안에서 거의 같은 사진(같은 영수증을 두 번 찍은 경우 등) → 경고만
+  const warns = [];
+  for (let a = 0; a < items.length; a++) for (let b = a + 1; b < items.length; b++) {
+    if (items[a].dhash.length === 64 && items[b].dhash.length === 64 &&
+        dhashDistance(dhashWords(items[a].dhash), dhashWords(items[b].dhash)) <= SIMILAR_MAX) warns.push(`영수증 ${a+1}과 ${b+1}`);
+  }
+  if (warns.length) html += `<div class="confirm-box" style="border-color:#f5c26b;background:#fff8e6"><h4 style="color:#b7791f">⚠️ 사진이 매우 비슷해요</h4><div style="font-size:15px;line-height:1.6">${warns.join(', ')}의 사진이 거의 같아 보여요. 같은 영수증을 두 번 넣지 않았는지 확인해주세요. (다른 영수증이 맞다면 그대로 제출하셔도 돼요)</div></div>`;
   document.getElementById('confirm-area').innerHTML = html;
 
   // 시재요청 금액 = 지원금 기준 합계
@@ -763,9 +847,9 @@ async function submitAll() {
   const monthlyTotal = parseInt(document.getElementById('w-monthly-total').value || 0);
   if (!monthlyTotal) { showToast('시재 요청 금액을 입력해주세요'); return; }
 
-  const division = wDivision === '백화점' ? '백화점 · ' + wStore : '사무실+직영쇼룸';
+  const division = divisionValue();
   const btn = document.getElementById('btn-submit');
-  btn.disabled = true; btn.textContent = '제출 중...';
+  btn.disabled = true; btn.textContent = `제출 중... 사진 ${items.length}장 올리는 중`;
 
   try {
     const now = new Date().toISOString();
@@ -776,24 +860,34 @@ async function submitAll() {
       content: x.isBook ? `도서비 [${x.bookTitle}] (구매 ${x.amount.toLocaleString('ko-KR')}원의 50%)` : x.content,
       place: x.place,
       amount: effAmt(x),
-      photo: x.photo
+      photo: x.photo,
+      sha: x.sha,
+      dhash: x.dhash
     }));
-    await apiPost({ action: 'addReceipt', id: Date.now(), submittedAt: now, month, author, division, items: receiptItems, monthlyTotal, status: 'pending' });
-
-    // 도서비접수: 도서 항목만 별도 저장 (구매금액 원가 포함)
+    // 도서비접수: 도서 항목 (구매금액 원가 포함) — 시재접수와 한 번에 보냄
     const bookItems = items.filter(x => x.isBook).map(x => ({
       title: x.bookTitle,
       price: x.amount,
       ratio: BOOK_RATIO,
       support: Math.floor(x.amount * BOOK_RATIO / 100)
     }));
-    if (bookItems.length) {
-      await apiPost({ action: 'addBook', id: Date.now() + 1, submittedAt: now, month, author, division, items: bookItems, status: 'pending' });
+    const r = await apiPost({ action: 'addReceipt', id: Date.now(), submittedAt: now, month, author, division,
+                              items: receiptItems, books: bookItems, monthlyTotal });
+    if (!r || !r.ok) {
+      if (r && r.error === 'duplicate_photo') {
+        const nums = (r.items || []).map(i => i + 1).join(', ');
+        showToast(`⚠️ 영수증 ${nums}의 사진은 이미 접수된 사진이에요`);
+        goStep(2);
+        return;
+      }
+      const msg = { rate: '접수가 몰리고 있어요. 1분 뒤 다시 시도해주세요', invalid: '입력값을 확인해주세요' }[r && r.error];
+      showToast('❌ ' + (msg || '제출 실패, 다시 시도해주세요'));
+      return;
     }
 
     const total = items.reduce((s, x) => s + effAmt(x), 0);
     document.getElementById('done-msg').innerHTML =
-      `${author}님의 ${month} 지출결의서가<br>정상적으로 접수되었습니다.<br><br>영수증 ${items.length}건` +
+      `${esc(author)}님의 ${month} 지출결의서가<br>정상적으로 접수되었습니다.<br><br>영수증 ${items.length}건` +
       (bookItems.length ? ` (도서 ${bookItems.length}건 포함)` : '') +
       ` · ₩${total.toLocaleString('ko-KR')}`;
     document.querySelectorAll('#page-submit .step').forEach(s => s.classList.remove('active'));
@@ -812,6 +906,7 @@ function resetWizard() {
   document.getElementById('w-monthly-total').value = '';
   document.getElementById('w-receipts').innerHTML = '';
   Object.keys(cardPhotos).forEach(k => delete cardPhotos[k]);
+  Object.keys(cardHashes).forEach(k => delete cardHashes[k]);
   wDivision = ''; wStore = '';
   document.querySelectorAll('.division-card, .store-btn').forEach(b => b.classList.remove('selected'));
   document.getElementById('store-select').style.display = 'none';
@@ -833,10 +928,54 @@ async function loadReceipts() {
     }
     map[id].items.push({
       date: dateOnly(r['지출일자']), content: r['지출내용'], place: r['지급처'],
-      amount: Number(r['지출금액']) || 0, photoUrl: r['사진'] || ''
+      amount: Number(r['지출금액']) || 0, photoUrl: r['사진'] || '',
+      sha: String(r['사진해시'] || ''), dhash: String(r['사진유사값'] || '')
     });
   });
   submissions = Object.values(map);
+  computeDupFlags();
+}
+
+// ── 중복 의심 자동 표시 (반려 건은 비교에서 제외)
+//  same   : 사진 파일이 완전히 같음 (사진해시 동일)
+//  similar: 사진이 거의 같음 (사진유사값 차이 작음)
+//  meta   : 지출일자 + 금액 + 지급처가 같음 (사진 값이 없는 예전 접수에도 적용)
+function computeDupFlags() {
+  const all = [];
+  submissions.forEach(sub => sub.items.forEach(it => {
+    it.dup = [];
+    if (sub.status !== 'rejected') all.push({ sub, it, n: all.length });
+  }));
+  const seen = new Set();
+  const add = (a, b, type) => {
+    const k = Math.min(a.n, b.n) + '-' + Math.max(a.n, b.n);
+    if (seen.has(k)) return;
+    seen.add(k);
+    a.it.dup.push({ type, sub: b.sub, it: b.it });
+    b.it.dup.push({ type, sub: a.sub, it: a.it });
+  };
+  const groupPairs = (keyFn, type) => {
+    const g = {};
+    all.forEach(x => { const k = keyFn(x); if (k) (g[k] = g[k] || []).push(x); });
+    Object.values(g).forEach(arr => {
+      for (let i = 0; i < arr.length; i++) for (let j = i + 1; j < arr.length; j++) add(arr[i], arr[j], type);
+    });
+  };
+  groupPairs(x => x.it.sha.length === 64 ? x.it.sha : '', 'same');
+  const withD = all.filter(x => x.it.dhash.length === 64).map(x => ({ x, w: dhashWords(x.it.dhash) }));
+  for (let i = 0; i < withD.length; i++) for (let j = i + 1; j < withD.length; j++) {
+    if (dhashDistance(withD[i].w, withD[j].w) <= SIMILAR_MAX) add(withD[i].x, withD[j].x, 'similar');
+  }
+  groupPairs(x => (x.it.date && x.it.amount)
+    ? x.it.date + '|' + x.it.amount + '|' + String(x.it.place || '').replace(/\s+/g, '').toLowerCase() : '', 'meta');
+}
+function hasDup(sub) { return sub.items.some(it => it.dup && it.dup.length); }
+function dupBadge(it) {
+  if (!it.dup || !it.dup.length) return '';
+  const lbl = { same: '동일 사진', similar: '유사 사진', meta: '날짜·금액·지급처 같음' };
+  const tip = it.dup.map(d => `${lbl[d.type]} → ${d.sub.author} · ${d.sub.month} · ${d.it.date} · ₩${d.it.amount.toLocaleString('ko-KR')}`).join('\n');
+  const strong = it.dup.some(d => d.type !== 'meta');
+  return `<br><span class="badge" style="background:${strong ? '#f8d7da' : '#fff3cd'};color:${strong ? '#721c24' : '#856404'};cursor:help" title="${esc(tip)}">⚠️ ${strong ? '사진 중복' : '중복 의심'} ${it.dup.length}</span>`;
 }
 async function loadBooks() {
   const rows = await apiGet('getBooks');
@@ -889,8 +1028,7 @@ async function adminLogin() {
 }
 function adminLogout() {
   if (adminToken) {
-    fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'logout', token: adminToken }) }).catch(() => {});
+    callServer({ action: 'logout', token: adminToken }).catch(() => {});
     adminToken = '';
   }
   adminLoggedIn = false;
@@ -942,9 +1080,12 @@ function reqAmtCell(sub) {
   return `₩${itemSum.toLocaleString('ko-KR')}` + (diff ? ` <span title="작성자 입력값: ₩${typed.toLocaleString('ko-KR')}" style="color:var(--red);cursor:help">⚠️</span>` : '');
 }
 
+// '백화점' 필터 = 백화점 · OO점 + 물류센터 (예전 '백화점 · 물류센터' 데이터 포함)
 function matchDivision(subDiv, filter) {
   if (!filter) return true;
-  return String(subDiv).trim().startsWith(filter);
+  const d = String(subDiv).trim();
+  if (filter === '백화점') return d.startsWith('백화점') || d.startsWith('물류센터');
+  return d.startsWith(filter);
 }
 
 // 사진 셀: 마우스 올리면 미리보기, 클릭하면 원본
@@ -956,7 +1097,8 @@ function photoCell(url) {
   if (!url || url === '업로드실패') return '-';
   const id = driveFileId(url);
   const thumb = id ? `https://drive.google.com/thumbnail?id=${id}&sz=w400` : '';
-  return `<span class="photo-link"><a href="${url}" target="_blank">🧾 보기</a>${thumb ? `<span class="photo-pop"><img src="${thumb}" loading="lazy"></span>` : ''}</span>`;
+  if (!/^https:\/\//.test(String(url))) return '-';
+  return `<span class="photo-link"><a href="${esc(url)}" target="_blank">🧾 보기</a>${thumb ? `<span class="photo-pop"><img src="${thumb}" loading="lazy"></span>` : ''}</span>`;
 }
 
 function renderReceipts() {
@@ -971,6 +1113,9 @@ function renderReceipts() {
   if (fm) data = data.filter(s=>s.month===fm);
   if (fs) data = data.filter(s=>s.status===fs);
   if (fd) data = data.filter(s=>matchDivision(s.division, fd));
+  const dupCount = data.filter(hasDup).length;
+  document.getElementById('f-dup-count').textContent = dupCount;
+  if (document.getElementById('f-dup').checked) data = data.filter(hasDup);
 
   const pending = submissions.filter(s=>s.status==='pending');
   const paid = submissions.filter(s=>s.status==='paid');
@@ -990,15 +1135,15 @@ function renderReceipts() {
     ? `<button class="btn-sm btn-pay" onclick="setReceiptStatus('${sub.id}','paid')">지급</button> <button class="btn-sm btn-reject" onclick="setReceiptStatus('${sub.id}','rejected')">반려</button>`
     : `<button class="btn-sm btn-undo" onclick="setReceiptStatus('${sub.id}','pending')">되돌리기</button>`;
   tbody.innerHTML = flat.map(({sub,item,idx,rowspan}) => `<tr>
-    ${idx===0?`<td rowspan="${rowspan}">${sub.month}<br><small style="color:var(--gray-400)">${sub.division||''}</small></td><td rowspan="${rowspan}">${sub.author}</td>`:''}
-    <td>${item.date}</td><td class="wrap">${item.content}</td><td>${item.place}</td>
+    ${idx===0?`<td rowspan="${rowspan}">${esc(sub.month)}<br><small style="color:var(--gray-400)">${esc(sub.division)}</small></td><td rowspan="${rowspan}">${esc(sub.author)}</td>`:''}
+    <td>${esc(item.date)}</td><td class="wrap">${esc(item.content)}${dupBadge(item)}</td><td>${esc(item.place)}</td>
     <td>${photoCell(item.photoUrl)}</td>
     <td style="text-align:right">₩${item.amount.toLocaleString('ko-KR')}</td>
     ${idx===0?`<td rowspan="${rowspan}" style="text-align:right;font-weight:700">${reqAmtCell(sub)}</td><td rowspan="${rowspan}">${sl[sub.status]}</td><td rowspan="${rowspan}">${ab(sub)}</td>`:''}
   </tr>`).join('');
 }
 async function setReceiptStatus(id,status) {
-  const s = submissions.find(x=>String(x.id)===String(id)); if (s) { s.status=status; renderReceipts(); }
+  const s = submissions.find(x=>String(x.id)===String(id)); if (s) { s.status=status; computeDupFlags(); renderReceipts(); }
   await apiPost({ action: 'updateStatus', sheetName: '시재접수', id, status });
 }
 
@@ -1034,8 +1179,8 @@ function renderBooks() {
     ? `<button class="btn-sm btn-pay" onclick="setBookStatus('${sub.id}','paid')">지급</button> <button class="btn-sm btn-reject" onclick="setBookStatus('${sub.id}','rejected')">반려</button>`
     : `<button class="btn-sm btn-undo" onclick="setBookStatus('${sub.id}','pending')">되돌리기</button>`;
   tbody.innerHTML = flat.map(({sub,item,idx,rowspan}) => `<tr>
-    ${idx===0?`<td rowspan="${rowspan}">${sub.month}<br><small style="color:var(--gray-400)">${sub.division||''}</small></td><td rowspan="${rowspan}">${sub.author}</td>`:''}
-    <td class="wrap">${item.title}</td>
+    ${idx===0?`<td rowspan="${rowspan}">${esc(sub.month)}<br><small style="color:var(--gray-400)">${esc(sub.division)}</small></td><td rowspan="${rowspan}">${esc(sub.author)}</td>`:''}
+    <td class="wrap">${esc(item.title)}</td>
     <td style="text-align:right">₩${item.price.toLocaleString('ko-KR')}</td>
     <td>${item.ratio}%</td>
     <td style="text-align:right;font-weight:700">₩${item.support.toLocaleString('ko-KR')}</td>
@@ -1060,9 +1205,14 @@ function parseMonthLabel(m) {
   const n = parseInt(String(m).replace(/[^0-9]/g,''));
   return n || 0;
 }
-function buildExpenseSheetRows(month, division) {
-  let receiptSubs = submissions.filter(s => s.month === month);
-  if (division) receiptSubs = receiptSubs.filter(s => matchDivision(s.division, division));
+// 엑셀에 넣을 접수: 선택한 월 + (상태 필터를 골랐으면 그 상태, 아니면 반려 제외)
+function exportSubs(month) {
+  const fs = document.getElementById('f-status').value;
+  return submissions.filter(s => s.month === month && (fs ? s.status === fs : s.status !== 'rejected'));
+}
+// 사무실·직영쇼룸 양식
+function buildExpenseSheetRows(receiptSubs, month) {
+  receiptSubs = receiptSubs.filter(s => matchDivision(s.division, '사무실+직영쇼룸'));
 
   const flat = [];
   receiptSubs.forEach(sub => {
@@ -1073,8 +1223,7 @@ function buildExpenseSheetRows(month, division) {
   flat.sort((a,b) => String(a.date).localeCompare(String(b.date)));
 
   const monthNum = parseMonthLabel(month);
-  const divLabel = division === '백화점' ? '백화점' : division === '사무실+직영쇼룸' ? '사무실' : '사무실';
-  const titleLabel = `${monthNum}월 ${divLabel} 지출결의서`;
+  const titleLabel = `${monthNum}월 사무실 지출결의서`;
   const aoa = [];
   for (let i=0;i<3;i++) aoa.push([]);
   aoa[1][1] = titleLabel;
@@ -1108,8 +1257,8 @@ function buildExpenseSheetRows(month, division) {
   return aoa;
 }
 // 백화점 · 물류센터 전용 엑셀: 지점명 + 사람별 그룹 + 개인 총합
-function buildDeptExpenseSheetRows(month) {
-  const deptSubs = submissions.filter(s => s.month === month && matchDivision(s.division, '백화점'));
+function buildDeptExpenseSheetRows(subs, month) {
+  const deptSubs = subs.filter(s => matchDivision(s.division, '백화점'));
 
   const byAuthor = {}; // author -> { store, items:[{date,amount,content,place}] }
   deptSubs.forEach(sub => {
@@ -1166,28 +1315,30 @@ function exportReceipts() {
   const fm = document.getElementById('f-month').value;
   if (!fm) { showToast('월을 먼저 선택해주세요 (엑셀은 월별로 다운로드됩니다)'); return; }
   const fd = document.getElementById('f-division').value;
+  const subs = exportSubs(fm);
+  const hasOffice = subs.some(s => matchDivision(s.division, '사무실+직영쇼룸'));
+  const hasDept = subs.some(s => matchDivision(s.division, '백화점'));
 
-  if (fd === '백화점') {
-    const { aoa, merges, monthNum } = buildDeptExpenseSheetRows(fm);
+  const wb = XLSX.utils.book_new();
+  // 사무실·직영쇼룸 시트
+  if ((fd === '' && hasOffice) || fd === '사무실+직영쇼룸') {
+    const ws = XLSX.utils.aoa_to_sheet(buildExpenseSheetRows(subs, fm));
+    ws['!merges'] = [{ s:{r:1,c:1}, e:{r:2,c:7} },{ s:{r:5,c:5}, e:{r:5,c:7} }];
+    ws['!cols'] = [{wch:2},{wch:10},{wch:2},{wch:12},{wch:2},{wch:12},{wch:2},{wch:11},
+                   {wch:11},{wch:11},{wch:28},{wch:2},{wch:12},{wch:2},{wch:10},{wch:2},{wch:10}];
+    XLSX.utils.book_append_sheet(wb, ws, (fm + ' 사무실').substring(0,30));
+  }
+  // 백화점·물류센터 시트 (지점명 + 사람별 묶음 양식)
+  if ((fd === '' && hasDept) || fd === '백화점') {
+    const { aoa, merges } = buildDeptExpenseSheetRows(subs, fm);
     const ws = XLSX.utils.aoa_to_sheet(aoa);
     ws['!merges'] = merges;
     ws['!cols'] = [{wch:18.78},{wch:10.78},{wch:12.78},{wch:11.78},{wch:8.43},{wch:26.78},{wch:14.78},{wch:10.78}];
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, (fm + ' 백화점').substring(0,30));
-    XLSX.writeFile(wb, `시스디자인_${fm}_백화점_지출결의서.xlsx`);
-    showToast('📥 다운로드 완료');
-    return;
+    XLSX.utils.book_append_sheet(wb, ws, (fm + ' 백화점·물류센터').substring(0,30));
   }
-
-  const aoa = buildExpenseSheetRows(fm, fd);
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!merges'] = [{ s:{r:1,c:1}, e:{r:2,c:7} },{ s:{r:5,c:5}, e:{r:5,c:7} }];
-  ws['!cols'] = [{wch:2},{wch:10},{wch:2},{wch:12},{wch:2},{wch:12},{wch:2},{wch:11},
-                 {wch:11},{wch:11},{wch:28},{wch:2},{wch:12},{wch:2},{wch:10},{wch:2},{wch:10}];
-  const wb = XLSX.utils.book_new();
-  const divLabel = fd ? (fd === '백화점' ? '백화점' : '사무실') : '전체';
-  XLSX.utils.book_append_sheet(wb, ws, (fm + ' ' + divLabel).substring(0,30));
-  XLSX.writeFile(wb, `시스디자인_${fm}_${divLabel}_지출결의서.xlsx`);
+  if (!wb.SheetNames.length) { showToast('해당 월에 내려받을 내역이 없습니다'); return; }
+  const label = fd === '백화점' ? '백화점물류센터' : fd === '사무실+직영쇼룸' ? '사무실' : '전체';
+  XLSX.writeFile(wb, `시스디자인_${fm}_${label}_지출결의서.xlsx`);
   showToast('📥 다운로드 완료');
 }
 function exportBooks() {
@@ -1234,9 +1385,9 @@ function renderLedger() {
   if(!sorted.length){tbody.innerHTML='';empty.style.display='block';return;}
   empty.style.display='none';
   tbody.innerHTML=[...sorted].reverse().map(e=>`<tr>
-    <td>${e.date}</td><td>${e.type==='in'?'⬆ 입금':'⬇ 출금'}</td>
+    <td>${esc(e.date)}</td><td>${e.type==='in'?'⬆ 입금':'⬇ 출금'}</td>
     <td class="${e.type==='in'?'amount-pos':'amount-neg'}" style="text-align:right">${e.type==='in'?'+':'-'}₩${e.amount.toLocaleString('ko-KR')}</td>
-    <td>${e.memo||'-'}</td>
+    <td>${esc(e.memo||'-')}</td>
     <td style="text-align:right;font-weight:800">₩${e._bal.toLocaleString('ko-KR')}</td>
     <td><button class="btn-sm btn-reject" onclick="delLedger('${e.id}')">삭제</button></td>
   </tr>`).join('');
@@ -1302,7 +1453,7 @@ function renderSettlement() {
     cashTbody.innerHTML = authorRows.map(([author, amt]) => {
       const d = denomBreakdown(amt); // 개인 지급용 - 정확한 금액 기준
       gTotal += amt; g50+=d.c50000; g10+=d.c10000; g1+=d.c1000;
-      return `<tr><td>${author}</td><td style="text-align:right;font-weight:700">₩${amt.toLocaleString('ko-KR')}</td>
+      return `<tr><td>${esc(author)}</td><td style="text-align:right;font-weight:700">₩${amt.toLocaleString('ko-KR')}</td>
         <td style="text-align:right">${d.c50000}장</td><td style="text-align:right">${d.c10000}장</td><td style="text-align:right">${d.c1000}장</td></tr>`;
     }).join('') + `<tr style="background:var(--gray-100);font-weight:800">
         <td>합계</td><td style="text-align:right">₩${gTotal.toLocaleString('ko-KR')}</td>
@@ -1338,9 +1489,9 @@ function renderSettlement() {
       gTotal += info.amount;
       const st = staffMap[author] || {};
       const bankMissing = !st.bank || !st.account;
-      return `<tr><td>${author}</td><td>${info.division}</td>
-        <td${bankMissing?' style="color:var(--red)"':''}>${st.bank || '⚠️ 미등록'}</td>
-        <td${bankMissing?' style="color:var(--red)"':''}>${st.account || '⚠️ 미등록'}</td>
+      return `<tr><td>${esc(author)}</td><td>${esc(info.division)}</td>
+        <td${bankMissing?' style="color:var(--red)"':''}>${esc(st.bank) || '⚠️ 미등록'}</td>
+        <td${bankMissing?' style="color:var(--red)"':''}>${esc(st.account) || '⚠️ 미등록'}</td>
         <td style="text-align:right;font-weight:700">₩${info.amount.toLocaleString('ko-KR')}</td></tr>`;
     }).join('') + `<tr style="background:var(--gray-100);font-weight:800"><td colspan="4">합계</td><td style="text-align:right">₩${gTotal.toLocaleString('ko-KR')}</td></tr>`;
   }
@@ -1443,7 +1594,7 @@ function renderStaff() {
     if (done) doneCount++;
     const badge = !month ? '<span style="color:var(--gray-400)">월을 선택하세요</span>'
       : done ? '<span class="badge badge-paid">✅ 제출완료</span>' : '<span class="badge badge-rejected">❌ 미제출</span>';
-    return `<tr><td>${st.name}</td><td>${st.division}</td><td>${st.bank||'-'}</td><td>${st.account||'-'}</td><td>${badge}</td></tr>`;
+    return `<tr><td>${esc(st.name)}</td><td>${esc(st.division)}</td><td>${esc(st.bank)||'-'}</td><td>${esc(st.account)||'-'}</td><td>${badge}</td></tr>`;
   }).join('');
   document.getElementById('staff-summary').textContent = month ? `제출완료 ${doneCount} / 전체 ${staffList.length}명` : '';
 }
